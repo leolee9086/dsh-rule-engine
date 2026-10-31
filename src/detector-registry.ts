@@ -14,10 +14,23 @@ interface ActiveRun { controller: AbortController; specifications: DetectorSpeci
 function heldState(value: unknown): value is DetectorHeldState {
   return isRecord(value) && Object.hasOwn(value, 'state') && typeof value.offset === 'number' && Object.hasOwn(value, 'params')
 }
+/**
+ * 读 Worker 回执。
+ *
+ * 两种形状都是正常的：带检测器规格的调用回 `{ events, states }`，
+ * 只跑规则的调用回一个事件数组（宿主检测器旁挂正则规则时就是这种）。
+ * 两种形状都要过同一套字段校验，形状不对仍然报错。
+ */
 function outputOf(value: unknown): { events: RuleEvent[]; states: Record<string, DetectorHeldState | null> } {
+  if (Array.isArray(value)) return { events: eventsOf(value), states: {} }
   if (!isRecord(value) || !Array.isArray(value.events) || !isRecord(value.states)) throw new Error('detector-worker-output-invalid')
+  const events = eventsOf(value.events), states: Record<string, DetectorHeldState | null> = {}
+  for (const [key, state] of Object.entries(value.states)) { if (state !== null && !heldState(state)) throw new Error('detector-worker-state-invalid'); states[key] = state }
+  return { events, states }
+}
+function eventsOf(raw: unknown[]): RuleEvent[] {
   const events: RuleEvent[] = []
-  for (const event of value.events) {
+  for (const event of raw) {
     if (!isRecord(event) || typeof event.sourceId !== 'string' || typeof event.ruleId !== 'string' || typeof event.ruleRevision !== 'number'
       || typeof event.stage !== 'string' || typeof event.occurrenceId !== 'string' || !Array.isArray(event.sourceSeqs) || !event.sourceSeqs.every((seq: unknown) => typeof seq === 'number')
       || !isRecord(event.block) || typeof event.block.id !== 'string' || typeof event.block.view !== 'string' || typeof event.block.role !== 'string' || typeof event.block.type !== 'string'
@@ -32,9 +45,7 @@ function outputOf(value: unknown): { events: RuleEvent[]; states: Record<string,
     events.push({ ...event, schemaVersion: 2, view: typeof event.view === 'string' ? event.view : block.view, blockId: typeof event.blockId === 'string' ? event.blockId : block.id, coordinate: 'utf16', sourceId: event.sourceId, ruleId: event.ruleId, ruleRevision: event.ruleRevision, stage: event.stage, occurrenceId: event.occurrenceId, sourceSeqs, block, ranges, captures: event.captures,
       ...(typeof event.triggerSeq === 'number' ? { triggerSeq: event.triggerSeq } : {}), ...(typeof event.field === 'string' ? { field: event.field } : {}), facts: isRecord(event.facts) ? event.facts : {} })
   }
-  const states: Record<string, DetectorHeldState | null> = {}
-  for (const [key, state] of Object.entries(value.states)) { if (state !== null && !heldState(state)) throw new Error('detector-worker-state-invalid'); states[key] = state }
-  return { events, states }
+  return events
 }
 async function releaseAll(releases: readonly (() => unknown | Promise<unknown>)[], primary?: unknown): Promise<void> {
   const errors: unknown[] = []
@@ -49,35 +60,56 @@ function mergeStates(previous: DetectorStates, updated: Record<string, DetectorH
 }
 /** 规则在全局顺序里的身份：v2 的 sourceId + id，和 sortUniqueRules 的去重口径一致。 */
 const ruleKey = (rule: { sourceId?: string; id: string }): string => JSON.stringify([rule.sourceId ?? null, rule.id])
+/** 参与本次检测的一条规则，以及它必须走哪条通路。 */
+interface Participant { rule: NormalizedRuleV2; host: boolean; spec?: DetectorSpecification }
+/** 一段连续的同通路规则。 */
+interface Segment { host: boolean; rules: NormalizedRuleV2[]; specifications: DetectorSpecification[] }
 /**
- * 两条通路合流：独占组仍按同一份全局顺序决出唯一的赢家。
+ * 按全局顺序把规则切成段。
  *
- * 两条通路各自排序、各自跑，所以同一个独占组可能两边都出了结果。这里按 compareRules
- * 的顺序取最靠前的那条规则，落败一方的事件丢弃。不能只按数组顺序拼接，否则低优先级的
- * 宿主规则会盖掉高优先级的 Worker 规则。
- *
- * 注意落败一方的回调已经执行过，它自己的状态记账不回滚——这是两条通路分开执行的代价，
- * 不会影响本趟输出的取舍。
+ * 独占组归谁只由这条顺序决定：先跑优先级高的，命中就记下组，后面的同组规则直接跳过。
+ * 两条通路不能各跑各的一整趟——那样低优先级的宿主规则会先占住组，把高优先级的 Worker
+ * 规则挡掉，反过来也一样。同通路的连续规则并成一段，免得为每条规则多跑一次 Worker。
  */
-function mergeEvents(local: readonly RuleEvent[], remote: readonly RuleEvent[], rules: readonly NormalizedRuleV2[]): RuleEvent[] {
-  const sorted = [...rules].sort(compareRules)
-  const rank = new Map(sorted.map((rule, index) => [ruleKey(rule), index]))
-  const groups = new Map<string, string>()
-  for (const rule of sorted) if (rule.exclusiveGroup !== undefined) groups.set(ruleKey(rule), rule.exclusiveGroup)
-  const place = (event: RuleEvent) => rank.get(ruleKey({ sourceId: event.sourceId, id: event.ruleId })) ?? Number.MAX_SAFE_INTEGER
-  const events = [...local, ...remote], claimed = new Map<string, number>()
-  for (const event of events) {
-    const group = groups.get(ruleKey({ sourceId: event.sourceId, id: event.ruleId }))
-    if (group === undefined) continue
-    const position = place(event)
-    const previous = claimed.get(group)
-    if (previous === undefined || position < previous) claimed.set(group, position)
+function orderedSegments(participants: readonly Participant[]): Segment[] {
+  const segments: Segment[] = []
+  for (const entry of [...participants].sort((left, right) => compareRules(left.rule, right.rule))) {
+    let segment = segments[segments.length - 1]
+    if (segment === undefined || segment.host !== entry.host) {
+      segment = { host: entry.host, rules: [], specifications: [] }
+      segments.push(segment)
+    }
+    segment.rules.push(entry.rule)
+    if (entry.spec !== undefined && !segment.specifications.includes(entry.spec)) segment.specifications.push(entry.spec)
   }
-  return events.filter(event => {
-    const group = groups.get(ruleKey({ sourceId: event.sourceId, id: event.ruleId }))
-    return group === undefined || place(event) === claimed.get(group)
-  }).sort((left, right) => place(left) - place(right) || left.occurrenceId.localeCompare(right.occurrenceId))
+  return segments
 }
+/** 累加独占组：同一组只保留全局顺序最靠前的决出者。 */
+function mergeClaims(claims: BlockedGroup[], claimed: readonly BlockedGroup[]): void {
+  for (const entry of claimed) {
+    const existing = claims.find(claim => claim.group === entry.group)
+    if (existing === undefined) claims.push({ ...entry })
+    else if (compareRuleOrderKey(entry.after, existing.after) < 0) existing.after = entry.after
+  }
+}
+/** 两条通路的事件按同一份全局顺序合并；独占组在各自段落里已经决出，这里只管顺序。 */
+function mergeEvents(local: readonly RuleEvent[], remote: readonly RuleEvent[], participants: readonly Participant[]): RuleEvent[] {
+  const rank = new Map([...participants].sort((left, right) => compareRules(left.rule, right.rule)).map((entry, index) => [ruleKey(entry.rule), index]))
+  // 事件只可能来自参检的规则；对不上就是协议出了问题，不能拿一个默认位次盖过去。
+  const place = (event: RuleEvent): number => {
+    const index = rank.get(ruleKey({ sourceId: event.sourceId, id: event.ruleId }))
+    if (index === undefined) throw new Error(`detector-event-rule-unknown:${event.ruleId}`)
+    return index
+  }
+  return [...local, ...remote].sort((left, right) => place(left) - place(right) || left.occurrenceId.localeCompare(right.occurrenceId))
+}
+/**
+ * 一次检测至少跨一个宏任务。
+ *
+ * 0.8.0 的检测总要等 Worker 往返，调用方因此可以依赖「检测还在飞」这件事：取消能落地，
+ * 策略变更能被观察到，串行锁也有意义。宿主回调本身是同步的，不能让这条路把语义改掉。
+ */
+const yieldToHost = (): Promise<void> => new Promise(resolve => { setImmediate(resolve) })
 /** 宿主通路已经决出的独占组，只带决出者的排序键。 */
 function claimedGroups(events: readonly RuleEvent[], rules: readonly NormalizedRuleV2[]): BlockedGroup[] {
   const claimed = new Map<string, RuleOrderKey>()
@@ -175,20 +207,16 @@ export function createDetectorRegistry(matcher: DetectionMatcher, { maxScopes = 
   const detect = async (input: DetectionInput, signal?: AbortSignal, { sessionId, scope, epoch, current = () => true }: DetectionOptions = {}): Promise<RuleEvent[]> => {
     if (closed) throw new Error('detector-registry-closed')
     const captured = generation
+    // 规则分两路：宿主检测器只能在本进程跑，其余（含不受控正则）一定进 Worker。
     const hostSpecifications: DetectorSpecification[] = [], workerSpecifications: DetectorSpecification[] = []
-    const hostRules: NormalizedRuleV2[] = [], workerRules: NormalizedRuleV2[] = []
+    const participants: Participant[] = []
     for (const rule of input.rules) {
-      // 非检测器规则带不受控正则，只能跟着 Worker 走：不能因为旁边挂了宿主检测器就搬上主线程。
-      if (rule.match.kind !== 'detector') { workerRules.push(rule); continue }
+      if (rule.match.kind !== 'detector') { participants.push({ rule, host: false }); continue }
       const spec = lookup(rule.match.ref, sessionId)
       if (!spec || spec.revision !== rule.match.revision || !spec.on.includes(input.stage)) continue
-      if (spec.hostCallbacks) {
-        if (!hostSpecifications.includes(spec)) hostSpecifications.push(spec)
-        hostRules.push(rule)
-      } else {
-        if (!workerSpecifications.includes(spec)) workerSpecifications.push(spec)
-        workerRules.push(rule)
-      }
+      const host = spec.hostCallbacks !== undefined, owned = host ? hostSpecifications : workerSpecifications
+      if (!owned.includes(spec)) owned.push(spec)
+      participants.push({ rule, host, spec })
     }
     if (scope && (typeof scope !== 'string' || typeof sessionId !== 'string' || !sessionId)) throw new Error('detector-stream-identity-required')
     const previousScope = scope ? scopes.get(scope) : undefined
@@ -198,7 +226,8 @@ export function createDetectorRegistry(matcher: DetectionMatcher, { maxScopes = 
     if (!hostSpecifications.length && !workerSpecifications.length) {
       if (scope) await release(scope, 'detectors-inactive', true)
       if (closed || generation !== captured || !current()) throw new Error('detector-policy-changed')
-      return outputOf({ events: await matcher.detect({ ...input, rules: workerRules }, signal), states: {} }).events
+      const rules = participants.map(entry => entry.rule)
+      return outputOf({ events: await matcher.detect({ ...input, rules }, signal), states: {} }).events
     }
     if (closed || generation !== captured || !current()) throw new Error('detector-policy-changed')
     if (signal?.aborted) throw signal.reason ?? new Error('detector-cancelled')
@@ -208,39 +237,58 @@ export function createDetectorRegistry(matcher: DetectionMatcher, { maxScopes = 
     const controller = new AbortController(), abort = () => controller.abort(signal?.reason)
     if (signal?.aborted) abort(); else signal?.addEventListener('abort', abort, { once: true })
     const run: ActiveRun = { controller, specifications: [...hostSpecifications, ...workerSpecifications], scope }; active.add(run)
+    const segments = orderedSegments(participants)
+    // 段落之间重验一次：没有这一层，只挂宿主检测器的那一趟会变成一段不可打断的同步代码。
+    const assertCurrent = (): void => {
+      if (closed) throw new Error('detector-registry-closed')
+      if (!current() || scope !== undefined && scopes.get(scope) !== held) throw new Error('detector-policy-changed')
+      // 取消是调用侧或注册方主动发起的，它给出的原因比「策略变了」更能说明发生了什么。
+      if (signal?.aborted) throw signal.reason ?? new Error('detector-cancelled')
+      if (controller.signal.aborted) throw controller.signal.reason ?? new Error('detector-cancelled')
+      if (generation !== captured) throw new Error('detector-policy-changed')
+    }
     run.done = (async () => {
       try {
-        // 宿主通路先跑：同一进程内同步完成，且它的独占组结果要交给 Worker 侧避让。
-        let localEvents: RuleEvent[] = []
-        if (hostSpecifications.length) {
-          const previous = (scope ? hostStates.get(scope) : undefined) ?? {}
-          const detectors = createHostDetectors(hostSpecifications, previous)
-          localEvents = detectRulesV2({ ...input, rules: hostRules, detectorMatch: detectors.match })
-          const states = mergeStates(previous, detectors.updated)
-          if (scope) {
-            const retainedBytes = [...hostStates.entries()].filter(([id]) => id !== scope).reduce((bytes, [, value]) => bytes + Buffer.byteLength(JSON.stringify(value), 'utf8'), 0)
-            if (retainedBytes + Buffer.byteLength(JSON.stringify(states), 'utf8') > maxStateBytes) throw new Error('detector-stream-state-budget-exceeded')
-            hostStates.set(scope, states)
+        await yieldToHost()
+        assertCurrent()
+        // 独占组沿全局顺序累积：高优先级的规则先决定，后面的同组规则根本不会执行，
+        // 所以不存在「跑完再丢弃结果」这回事。
+        const claims: BlockedGroup[] = []
+        const localEvents: RuleEvent[] = [], remoteEvents: RuleEvent[] = []
+        let localStates = (scope ? hostStates.get(scope) : undefined) ?? {}
+        let remoteStates = held.states
+        for (const segment of segments) {
+          if (segment.host) {
+            const detectors = createHostDetectors(segment.specifications, localStates)
+            const events = detectRulesV2({ ...input, rules: segment.rules, blockedGroups: claims, detectorMatch: detectors.match })
+            localStates = mergeStates(localStates, detectors.updated)
+            localEvents.push(...events)
+            mergeClaims(claims, claimedGroups(events, segment.rules))
+          } else {
+            const output = outputOf(await matcher.detect({ ...input, rules: segment.rules, blockedGroups: claims,
+              detectorSpecifications: segment.specifications, detectorStates: remoteStates }, controller.signal))
+            assertDetectorJson(output.states)
+            remoteStates = mergeStates(remoteStates, output.states)
+            remoteEvents.push(...output.events)
+            mergeClaims(claims, claimedGroups(output.events, segment.rules))
           }
+          assertCurrent()
         }
-        // 只有宿主规则时不必进 Worker；只要还有非检测器规则或 Worker 检测器规则就得走一趟。
-        if (!workerRules.length) {
-          if (closed || controller.signal.aborted || generation !== captured || !current() || scope && scopes.get(scope) !== held) throw new Error('detector-policy-changed')
-          if (scope) held.specifications = [...new Set([...held.specifications, ...hostSpecifications])]
-          return localEvents
-        }
-        // 宿主已决出的独占组连同决出者的排序键一起交给 Worker：那边只跳过排在后面的规则。
-        const blockedGroups = claimedGroups(localEvents, hostRules)
-        const output = outputOf(await matcher.detect({ ...input, rules: workerRules, blockedGroups, detectorSpecifications: workerSpecifications, detectorStates: held.states }, controller.signal))
-        if (closed || controller.signal.aborted || generation !== captured || !current() || scope && scopes.get(scope) !== held) throw new Error('detector-policy-changed')
-        assertDetectorJson(output.states)
+        // 状态等整趟成功后才提交：中途取消或策略变更不会留下半截状态。
         if (scope) {
-          const states = mergeStates(held.states, output.states)
-          const retainedBytes = [...scopes.values()].filter(value => value !== held).reduce((bytes, value) => bytes + Buffer.byteLength(JSON.stringify(value.states), 'utf8'), 0)
-          if (retainedBytes + Buffer.byteLength(JSON.stringify(states), 'utf8') > maxStateBytes) throw new Error('detector-stream-state-budget-exceeded')
-          held.states = states; held.specifications = [...new Set([...held.specifications, ...workerSpecifications])]
+          if (hostSpecifications.length) {
+            const retained = [...hostStates.entries()].filter(([id]) => id !== scope).reduce((bytes, [, value]) => bytes + Buffer.byteLength(JSON.stringify(value), 'utf8'), 0)
+            if (retained + Buffer.byteLength(JSON.stringify(localStates), 'utf8') > maxStateBytes) throw new Error('detector-stream-state-budget-exceeded')
+            hostStates.set(scope, localStates)
+          }
+          if (workerSpecifications.length) {
+            const retained = [...scopes.values()].filter(value => value !== held).reduce((bytes, value) => bytes + Buffer.byteLength(JSON.stringify(value.states), 'utf8'), 0)
+            if (retained + Buffer.byteLength(JSON.stringify(remoteStates), 'utf8') > maxStateBytes) throw new Error('detector-stream-state-budget-exceeded')
+            held.states = remoteStates
+          }
+          held.specifications = [...new Set([...held.specifications, ...hostSpecifications, ...workerSpecifications])]
         }
-        return mergeEvents(localEvents, output.events, input.rules)
+        return mergeEvents(localEvents, remoteEvents, participants)
       } finally { held.busy = false; signal?.removeEventListener('abort', abort); active.delete(run) }
     })()
     return run.done
@@ -266,21 +314,23 @@ export function createDetectorRegistry(matcher: DetectionMatcher, { maxScopes = 
       if (feeds.has(scopeId) || resets.has(scopeId)) throw new Error('detector-stream-concurrent-feed')
       const scope = scopes.get(scopeId)
       if (!scope) return
-      const host = scope.specifications.filter(spec => spec.hostCallbacks)
-      const states = hostStates.get(scopeId)
-      if (host.length && states) {
-        const dropped = Object.fromEntries(Object.entries(states).filter(([, value]) => value.blockKey === blockKey))
-        for (const key of Object.keys(dropped)) delete states[key]
-        if (Object.keys(dropped).length) createHostDetectors(host, dropped).reset('block-ended')
-      }
-      const remote = scope.specifications.filter(spec => !spec.hostCallbacks)
-      const remoteStates = Object.fromEntries(Object.entries(scope.states).filter(([, value]) => value.blockKey === blockKey))
-      for (const key of Object.keys(remoteStates)) delete scope.states[key]
-      if (remote.length && Object.keys(remoteStates).length) {
-        const resetting = matcher.detect({ detectorSpecifications: remote, detectorStates: remoteStates, detectorReset: 'block-ended' })
-        resets.set(scopeId, resetting)
-        try { await resetting } finally { if (resets.get(scopeId) === resetting) resets.delete(scopeId) }
-      }
+      // 收尾也统一登到 resets 里：回调在宿主侧同步完成不代表「重置期间不接受新喂入」失效，
+      // 那条规则对两条通路应该是同一条。
+      const resetting = (async () => {
+        const host = scope.specifications.filter(spec => spec.hostCallbacks)
+        const states = hostStates.get(scopeId)
+        if (host.length && states) {
+          const dropped = Object.fromEntries(Object.entries(states).filter(([, value]) => value.blockKey === blockKey))
+          for (const key of Object.keys(dropped)) delete states[key]
+          if (Object.keys(dropped).length) createHostDetectors(host, dropped).reset('block-ended')
+        }
+        const remote = scope.specifications.filter(spec => !spec.hostCallbacks)
+        const remoteStates = Object.fromEntries(Object.entries(scope.states).filter(([, value]) => value.blockKey === blockKey))
+        for (const key of Object.keys(remoteStates)) delete scope.states[key]
+        if (remote.length && Object.keys(remoteStates).length) await matcher.detect({ detectorSpecifications: remote, detectorStates: remoteStates, detectorReset: 'block-ended' })
+      })()
+      resets.set(scopeId, resetting)
+      try { await resetting } finally { if (resets.get(scopeId) === resetting) resets.delete(scopeId) }
     },
     async close() {
       closed = true; generation++
