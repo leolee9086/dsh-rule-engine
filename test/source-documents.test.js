@@ -1,4 +1,4 @@
-import test from 'node:test'
+import test, { mock } from 'node:test'
 import assert from 'node:assert/strict'
 import { createEngine } from '../lib/index.js'
 
@@ -9,15 +9,16 @@ const rule = (overrides = {}) => ({ schemaVersion: 2, id: 'notice', revision: 1,
 const document = (id = 'note', declaration = rule(), body = 'BODY', rootId = 'root') => ({ id, rootId, title: 'Title',
   text: '```dsh-rule\n' + JSON.stringify(declaration) + '\n```\n\n' + body })
 
-function fixture(t, rows = [document()], refreshMs = 60000) {
-  const engine = createEngine(), errors = [], calls = [], state = { rows, keys: ['local'], offline: false, gate: undefined, changes: 0, stopped: false }
+function fixture(t, rows = [document()], refreshMs) {
+  const engine = createEngine(), errors = [], calls = [], state = { rows, keys: ['local'], offline: false, failures: 0, keysHook: undefined, gate: undefined, changes: 0, stopped: false }
   const runtime = engine.events({ save() {}, saveCapacity() {}, changed() { state.changes++ }, sinceSeq: () => -1, report: error => errors.push(error) })
   let receive
-  const sources = runtime.connectDocuments({ plugin: 'documents-test', refreshMs, keys: () => state.keys, sourceId: key => 'notes:' + key,
+  const sources = runtime.connectDocuments({ plugin: 'documents-test', ...(refreshMs === undefined ? {} : { refreshMs }), keys: () => { state.keysHook?.(); return state.keys }, sourceId: key => 'notes:' + key,
     accepts: (key, sessionId) => state.keys.includes(key) && sessionId === 'allowed', report: error => errors.push(error),
     async read(key, roots, signal) {
       assert.equal(key, 'local'); assert.ok(signal); calls.push(roots)
       const gate = state.gate; state.gate = undefined; if (gate) await gate()
+      if (state.failures > 0) { state.failures--; throw new Error('io-offline') }
       if (state.offline) throw new Error('io-offline')
       return state.rows.filter(row => !roots || roots.includes(row.rootId))
     },
@@ -31,6 +32,11 @@ const settle = async condition => {
   const deadline = Date.now() + 5000
   while (!condition() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 5))
   assert.ok(condition(), 'document update did not settle')
+}
+const flush = () => new Promise(resolve => setImmediate(resolve))
+const advanceTimers = ms => {
+  mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+  try { mock.timers.tick(ms) } finally { mock.timers.reset() }
 }
 
 test('documents use the canonical declaration and invalid siblings remain visible as diagnostics', async t => {
@@ -77,14 +83,18 @@ test('real source registration compiles extensions once and reuses the same owne
   assert.deepEqual(errors, [])
 })
 
-test('source growth respects real capacity and retries cached documents without IO', async t => {
+test('source growth respects real capacity and retries cached documents on capacity changes without IO', async t => {
   const f = fixture(t, [document()], 25)
   await f.sources.refresh(); await f.runtime.setCapacity({ revision: 0, maxRules: 1 })
   f.state.rows.push(document('second'))
   await f.sources.refresh(); assert.equal(f.rules().length, 1)
   const calls = f.calls.length
+  advanceTimers(1000)
+  assert.equal(f.rules().length, 1, 'capacity rejection is not retried without an event')
+  assert.equal(f.calls.length, calls)
   await f.runtime.setCapacity({ revision: 1, maxRules: 0 })
-  await settle(() => f.rules().length === 2)
+  await flush()
+  assert.equal(f.rules().length, 2)
   assert.equal(f.calls.length, calls); assert.ok(f.errors.length > 0)
 })
 
@@ -117,6 +127,155 @@ test('changes during a read survive and offline results cannot republish stale s
   assert.equal(f.calls.at(-1), undefined)
   await f.runtime.close(); assert.equal(f.state.stopped, true); assert.deepEqual(f.engine.sources(), [])
   assert.throws(() => f.runtime.connectDocuments({}), /closed/)
+})
+
+test('failed reads wait for a later event and recover without periodic retry', async t => {
+  const f = fixture(t, [document()], 25)
+  await f.sources.refresh(); assert.equal(f.rules().length, 1)
+  f.state.offline = true
+  f.notify({ kind: 'change', roots: ['root'] })
+  await flush()
+  assert.equal(f.calls.length, 2); assert.equal(f.engine.sources().length, 0)
+  const calls = f.calls.length
+  advanceTimers(1000)
+  assert.equal(f.calls.length, calls, 'a failed read cannot retry on a timer')
+  assert.deepEqual(f.rules(), [])
+  f.state.offline = false
+  f.notify({ kind: 'change', roots: ['root'] })
+  await flush()
+  assert.equal(f.rules().length, 1); assert.equal(f.calls.length, calls + 1)
+})
+
+test('a failed read promotes changes queued during it to a full scan', async t => {
+  const f = fixture(t); await f.sources.refresh()
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve }), gate = new Promise(resolve => { release = resolve })
+  f.state.gate = async () => { entered(); await gate }
+  f.state.failures = 1
+  f.state.rows = [document('note', rule(), 'FIRST')]
+  f.notify({ kind: 'change', roots: ['root'] }); await started
+  f.notify({ kind: 'change', roots: ['root'] })
+  f.state.rows = [document('note', rule(), 'SECOND'), document('second', rule(), 'SECOND', 'new-root')]
+  release(); await flush()
+  assert.deepEqual(f.calls.at(-1), undefined, 'a failed read with queued roots must rescan fully')
+  assert.equal(f.rules().length, 2)
+  assert.ok(f.rules().some(value => value.id === 'second:notice'))
+})
+
+test('a change delivered as the scan completes is not stranded', async t => {
+  const f = fixture(t); await f.sources.refresh()
+  f.state.rows = [document('note', rule(), 'FIRST')]
+  f.state.keysHook = () => {
+    f.state.keysHook = undefined
+    f.state.rows = [document('note', rule(), 'SECOND')]
+    queueMicrotask(() => f.notify({ kind: 'change', roots: ['root'] }))
+  }
+  f.notify({ kind: 'change', roots: ['root'] })
+  await flush()
+  assert.equal(f.calls.length, 3)
+  assert.equal(f.rules()[0].actions[0].template, 'SECOND')
+})
+
+test('refresh resolves only after its follow-up scan publishes', async t => {
+  const f = fixture(t); await f.sources.refresh()
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve }), gate = new Promise(resolve => { release = resolve })
+  f.state.gate = async () => { entered(); await gate }
+  f.state.rows = [document('note', rule(), 'FIRST')]
+  f.notify({ kind: 'change', roots: ['root'] }); await started
+  f.state.rows = [document('note', rule(), 'SECOND')]
+  let refreshed = false
+  const refreshing = f.sources.refresh().then(() => { refreshed = true })
+  await flush(); assert.equal(refreshed, false)
+  release(); await refreshing
+  assert.equal(refreshed, true)
+  assert.equal(f.calls.length, 3)
+  assert.equal(f.rules()[0].actions[0].template, 'SECOND')
+})
+
+test('ready supersedes a stalled read and stale results never publish', async t => {
+  const f = fixture(t); await f.sources.refresh(); assert.equal(f.rules().length, 1)
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve }), gate = new Promise(resolve => { release = resolve })
+  f.state.gate = async () => { entered(); await gate }
+  f.state.rows = [document('note', rule(), 'STALE')]
+  f.notify({ kind: 'change', roots: ['root'] }); await started
+  f.state.gate = undefined
+  f.state.rows = [document('note', rule(), 'FRESH')]
+  f.notify({ kind: 'ready' })
+  await flush()
+  assert.equal(f.rules()[0]?.actions[0].template, 'FRESH')
+  release(); f.state.rows = [document('note', rule(), 'STALE')]
+  await flush()
+  assert.equal(f.rules()[0].actions[0].template, 'FRESH')
+})
+
+test('dispose returns while a read ignores abort and late results never publish', async t => {
+  const f = fixture(t); await f.sources.refresh(); assert.equal(f.rules().length, 1)
+  let entered, release
+  const started = new Promise(resolve => { entered = resolve }), gate = new Promise(resolve => { release = resolve })
+  f.state.gate = async () => { entered(); await gate }
+  f.state.rows = [document('note', rule(), 'LATE')]
+  f.notify({ kind: 'change', roots: ['root'] }); await started
+  const closing = f.runtime.close()
+  const outcome = await Promise.race([closing.then(() => 'closed'), flush().then(() => 'timeout')])
+  assert.equal(outcome, 'closed')
+  assert.equal(f.state.stopped, true)
+  assert.deepEqual(f.engine.sources(), [])
+  release(); await flush()
+  assert.deepEqual(f.engine.sources(), []); assert.deepEqual(f.rules(), [])
+})
+
+test('capacity freed by shrinking another source republishes pending documents without IO', async t => {
+  const f = fixture(t, [document()], 25)
+  await f.sources.refresh(); await f.runtime.setCapacity({ revision: 0, maxRules: 3 })
+  const declaration = id => ({ ...rule({ id }), sourceId: 'blocker' })
+  const blocker = f.runtime.registerSource({ sourceId: 'blocker', plugin: 'test', revision: 1, rules: [declaration('blocker-one'), declaration('blocker-two')] })
+  assert.equal(f.rules().length, 3)
+  f.state.rows.push(document('second'))
+  await f.sources.refresh(); assert.equal(f.rules().length, 3)
+  const calls = f.calls.length
+  blocker.replace({ sourceId: 'blocker', plugin: 'test', revision: 2, rules: [declaration('blocker-one')] })
+  assert.ok(!f.rules().some(value => value.id === 'second:notice'), 'capacity retry must not re-enter the replace stack')
+  await flush()
+  assert.equal(f.calls.length, calls)
+  assert.equal(f.rules().length, 3)
+  assert.ok(f.rules().some(value => value.id === 'second:notice'))
+})
+
+test('capacity freed by disposing another source republishes pending documents without IO', async t => {
+  const f = fixture(t, [document()], 25)
+  await f.sources.refresh(); await f.runtime.setCapacity({ revision: 0, maxRules: 2 })
+  const blocker = f.runtime.registerSource({ sourceId: 'blocker', plugin: 'test', revision: 1, rules: [{ ...rule({ id: 'blocker' }), sourceId: 'blocker' }] })
+  assert.equal(f.rules().length, 2)
+  f.state.rows.push(document('second'))
+  await f.sources.refresh(); assert.equal(f.rules().length, 2)
+  const calls = f.calls.length
+  const disposing = blocker.dispose()
+  assert.ok(!f.rules().some(value => value.id === 'second:notice'), 'capacity retry must not re-enter the dispose stack')
+  await disposing; await flush()
+  assert.equal(f.calls.length, calls)
+  assert.equal(f.rules().length, 2)
+  assert.ok(f.rules().some(value => value.id === 'second:notice'))
+})
+
+test('capacity release notifications coalesce until the mutation stack unwinds', async t => {
+  const f = fixture(t, [document()], 25)
+  await f.sources.refresh(); await f.runtime.setCapacity({ revision: 0, maxRules: 4 })
+  const declaration = (id, sourceId) => ({ ...rule({ id }), sourceId })
+  const first = f.runtime.registerSource({ sourceId: 'blocker-a', plugin: 'test', revision: 1, rules: [declaration('a-one', 'blocker-a'), declaration('a-two', 'blocker-a')] })
+  const second = f.runtime.registerSource({ sourceId: 'blocker-b', plugin: 'test', revision: 1, rules: [declaration('b-one', 'blocker-b')] })
+  assert.equal(f.rules().length, 4)
+  f.state.rows.push(document('second'))
+  await f.sources.refresh(); assert.equal(f.rules().length, 4)
+  let notifications = 0
+  const stop = f.runtime.observeDocumentCapacity(() => { notifications++ })
+  t.after(stop)
+  const a = first.dispose(), b = second.dispose()
+  assert.equal(notifications, 0)
+  await Promise.all([a, b]); await flush()
+  assert.equal(notifications, 1)
+  assert.ok(f.rules().some(value => value.id === 'second:notice'))
 })
 
 test('document body does not change argument patches or synchronous text transforms', async t => {

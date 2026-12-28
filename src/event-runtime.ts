@@ -117,6 +117,7 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
   let settings = CapacitySettings.parse(capacity ?? { revision: 0, maxRules: config.maxRules })
   let capacityWrite: Promise<unknown> = Promise.resolve()
   const rejectedSources = new Map<string, Rejection>()
+  let closed = false
   const records = new Map([...entries].map(([id, value]) => {
     const state = SessionState.parse(jsonCopy(value))
     if (readDeliveries) {
@@ -145,6 +146,21 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
   const sourceAliases = new Map<string, string>()
   const sourceModes = new Map<string, boolean>()
   const documentConnections = new Set<ReturnType<typeof connectRuleDocuments>>()
+  const documentCapacityListeners = new Set<() => void>()
+  let documentCapacityScheduled = false
+  const registeredRules = () => [...sources.values()].reduce((count, item) => count + item.value.rules.length, 0)
+  /** 提高上限、撤回或精简来源都可能腾出容量。只为被拒绝的候选合并通知，不在变更栈内重入发布。 */
+  const notifyDocumentCapacity = () => {
+    if (closed || documentCapacityScheduled || !documentCapacityListeners.size || !rejectedSources.size) return
+    documentCapacityScheduled = true
+    queueMicrotask(() => {
+      documentCapacityScheduled = false
+      if (closed) return
+      for (const listener of [...documentCapacityListeners]) {
+        try { listener() } catch (error) { report(error) }
+      }
+    })
+  }
   const prepareSource = (input: unknown, collectInvalid = false) => {
     const envelope = SourceEnvelope.parse(input), checks: (() => boolean)[] = []
     const rules: SourceValue['rules'] = [], compiled: ScheduledAction[] = [], diagnostics = [...envelope.diagnostics]
@@ -174,6 +190,8 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
     return [name, BUILT_IN_EVENT_NAMES.has(name) || customEvents.has(name), customEvents.nativeName(name)]
   }))
   const refreshCapabilities = () => {
+    // 这个检查也从请求读取路径进入，只统计确实重新编译的来源。
+    let freed = 0
     for (const [sourceId, held] of sources) {
       if ((sourceChecks.get(sourceId) ?? []).every(check => check()) && sourceAliases.get(sourceId) === aliasStamp(held.value)) continue
       invalidate(sourceId)
@@ -186,13 +204,15 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
         sources.set(sourceId, { ...held, token: randomUUID(), value: { ...held.value, rules: [] }, compiled: [] })
         sourceAliases.set(sourceId, aliasStamp(held.value)); report(error)
       }
+      freed += held.value.rules.length - (sources.get(sourceId)?.value.rules.length ?? 0)
       changed(held.value.sessionId)
     }
+    if (freed > 0) notifyDocumentCapacity()
   }
   const stopCapabilities = registry?.observeCapabilities(refreshCapabilities)
   const chains = new Map<string, Promise<unknown>>(), queues = new Map<string, Run[]>(), running = new Map<string, Run>()
   const failures = new Map<string, unknown>(), admissions = new Set<{ sessionId: string; controller: AbortController; task?: Promise<void> }>()
-  let closed = false, pumping = false
+  let pumping = false
   // Registry-owned execution tokens define ticket lifetime. Rule execution budgets
   // must not expire a completed verdict while another hook or approval is pending.
   const tickets = createDenialTickets()
@@ -899,7 +919,6 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
         rules: source.rules.filter(acceptRule).map(rule => ({ id: rule.id, title: rule.title ?? rule.id, description: rule.description ?? rule.actions.find(action => action.delivery)?.template,
           definition: rule, actions: rule.actions.filter(action => action.delivery).map(action => ({ id: action.id, title: action.id === 'model' ? '模型提醒' : action.id, defaultEnabled: action.enabledDefault, requires: action.dependsOn })) })) }))
   }
-  const registeredRules = () => [...sources.values()].reduce((count, item) => count + item.value.rules.length, 0)
   const capacitySnapshot = () => structuredClone({ ...settings, registeredRules: registeredRules(), rejections: [...rejectedSources.values()] })
   return {
     capacitySnapshot,
@@ -964,6 +983,7 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
         await saveCapacity(next)
         settings = next
         changed()
+        notifyDocumentCapacity()
         return capacitySnapshot()
       })
       capacityWrite = task
@@ -983,6 +1003,12 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
       } }
       documentConnections.add(handle)
       return handle
+    },
+    /** 容量变化时让文档连接重试被容量拒绝的缓存快照，不触发文档读取。 */
+    observeDocumentCapacity(listener: () => void) {
+      if (closed) return () => {}
+      documentCapacityListeners.add(listener)
+      return () => { documentCapacityListeners.delete(listener) }
     },
     registerSource(input: unknown, { acceptSession = () => true, collectInvalid = false }: { acceptSession?: (sessionId: string) => boolean; collectInvalid?: boolean } = {}) {
       if (closed) throw new Error('reminder-runtime-closed')
@@ -1019,12 +1045,23 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
           return { rules: accepted ? held.value.rules : [], checks: sourceChecks.get(next.sourceId) ?? [] }
         }) ?? (() => {}))
         changed(next.sessionId)
+        if (totalRules < previousCount) notifyDocumentCapacity()
       }
       replace(input, initial)
       let disposed = false
       return { replace: (next: unknown) => { if (disposed) throw new Error('reminder-source-disposed'); replace(next) },
-        async dispose() { if (disposed) return; disposed = true; invalidate(value.sourceId); sources.delete(value.sourceId); sourceInputs.delete(value.sourceId); sourceModes.delete(value.sourceId); sourceChecks.delete(value.sourceId); sourceAliases.delete(value.sourceId); registryDisposers.get(value.sourceId)?.(); registryDisposers.delete(value.sourceId); changed(value.sessionId)
-          await Promise.allSettled([...running.values()].filter(run => run.items.some(item => item.source.sourceId === value.sourceId)).map(run => run.task)) } }
+        async dispose() {
+          if (disposed) return
+          disposed = true
+          const released = sources.get(value.sourceId)?.value.rules.length ?? 0
+          invalidate(value.sourceId)
+          sources.delete(value.sourceId); sourceInputs.delete(value.sourceId); sourceModes.delete(value.sourceId)
+          sourceChecks.delete(value.sourceId); sourceAliases.delete(value.sourceId)
+          registryDisposers.get(value.sourceId)?.(); registryDisposers.delete(value.sourceId)
+          changed(value.sessionId)
+          if (released) notifyDocumentCapacity()
+          await Promise.allSettled([...running.values()].filter(run => run.items.some(item => item.source.sourceId === value.sourceId)).map(run => run.task))
+        } }
     },
     registerDetector(input: unknown) {
       const value = Detector.parse(input)
@@ -1381,6 +1418,7 @@ export function createEventRuntime({ registry, catalog = { names: new Set(), sha
       closed = true
       stopCapabilities?.()
       await Promise.all([...documentConnections].map(connection => connection.dispose()))
+      documentCapacityListeners.clear()
       for (const admission of admissions) admission.controller.abort(new Error('reminder-runtime-closed'))
       for (const queue of queues.values()) for (const run of queue) { run.resolve() }
       queues.clear()
